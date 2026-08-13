@@ -601,7 +601,7 @@ def gelu(x):
 # User-defined Metal kernels
 # ---------------------------------------------------------------------------
 
-_metal_kernel_jit_p = core.Primitive("mps.metal_kernel_jit")
+_metal_kernel_jit_p = Primitive("mps.metal_kernel_jit")
 _metal_kernel_jit_p.multiple_results = True
 
 
@@ -618,7 +618,7 @@ def _metal_kernel_jit_abstract(
     out_dtypes,
 ):
     return tuple(
-        core.ShapedArray(shape, jnp.dtype(dtype))
+        ShapedArray(shape, jnp.dtype(dtype))
         for shape, dtype in zip(out_shapes, out_dtypes)
     )
 
@@ -736,7 +736,7 @@ def metal_kernel_jit(
     )
 
 
-_metal_kernel_lib_p = core.Primitive("mps.metal_kernel_lib")
+_metal_kernel_lib_p = Primitive("mps.metal_kernel_lib")
 _metal_kernel_lib_p.multiple_results = True
 
 
@@ -754,7 +754,7 @@ def _metal_kernel_lib_abstract(
     out_dtypes,
 ):
     return tuple(
-        core.ShapedArray(shape, jnp.dtype(dtype))
+        ShapedArray(shape, jnp.dtype(dtype))
         for shape, dtype in zip(out_shapes, out_dtypes)
     )
 
