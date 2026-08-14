@@ -115,6 +115,47 @@ bool IsValidSdpaMaskDtype(const mlx::core::array& mask) {
            mlx::core::issubdtype(mask.dtype(), mlx::core::floating);
 }
 
+// MLX's fused SDPA kernels cover only a fixed set of head dimensions — 64/80/128 for the full
+// path, 64/96/128/256 for the vector path (see ScaledDotProductAttention::use_fallback). Anything
+// else silently takes an unfused fallback that materialises the entire score matrix. For the
+// attention shapes protein structure models use (AlphaFold2 8 and 32, Boltz-2 triangle attention
+// 32, token attention 24) that fallback is catastrophic: with the third index folded into the
+// batch it is hundreds of GiB. See jax-mps#203.
+//
+// Zero-padding the head axis is exact, not an approximation: the padded lanes contribute 0 to
+// q·k, and the padded value lanes produce output lanes that are sliced off again. Only 64 and 128
+// are padded to, because those are the two dims supported by BOTH the full and the vector path,
+// so the choice cannot depend on the sequence length.
+int SdpaPaddedHeadDim(int head_dim) {
+    if (head_dim == 64 || head_dim == 80 || head_dim == 128)
+        return head_dim;   // already fused
+    if (head_dim < 64)
+        return 64;
+    if (head_dim < 128)
+        return 128;
+    return head_dim;       // > 128: no kernel exists, leave it to the fallback
+}
+
+// Zero-pad the trailing (head) axis up to `padded`.
+mlx::core::array PadHeadDim(const mlx::core::array& x, int padded) {
+    int head_dim = x.shape().back();
+    if (head_dim >= padded)
+        return x;
+    std::vector<std::pair<int, int>> width(x.ndim(), {0, 0});
+    width.back() = {0, padded - head_dim};
+    return mlx::core::pad(x, width, mlx::core::zeros(mlx::core::Shape{}, x.dtype()));
+}
+
+// Drop padded lanes from the trailing (head) axis.
+mlx::core::array UnpadHeadDim(const mlx::core::array& x, int head_dim) {
+    if (x.shape().back() == head_dim)
+        return x;
+    mlx::core::Shape start(x.ndim(), 0);
+    mlx::core::Shape stop = x.shape();
+    stop.back() = head_dim;
+    return mlx::core::slice(x, std::move(start), std::move(stop));
+}
+
 // Common helper for return-like operations (func.return, stablehlo.return)
 bool CollectReturnValues(mlir::Operation* op, ValueMap& values,
                          std::vector<mlx::core::array>& outputs, const char* opName) {
@@ -1509,9 +1550,15 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
             scale = static_cast<float>(*v);
 
         auto additive_mask = MaskToAdditive(*mask, queries->dtype());
-        auto result = mlx::core::fast::scaled_dot_product_attention(*queries, *keys, *vals, scale,
-                                                                    "", additive_mask);
-        values.emplace(ToKey(op->getResult(0)), std::move(result));
+        // Output head dim follows the VALUES; MLX's fused path additionally requires query and
+        // value head dims to match, so both are padded to the same target.
+        int q_head_dim = queries->shape().back();
+        int v_head_dim = vals->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
+        auto result = mlx::core::fast::scaled_dot_product_attention(
+            PadHeadDim(*queries, padded), PadHeadDim(*keys, padded), PadHeadDim(*vals, padded),
+            scale, "", additive_mask);
+        values.emplace(ToKey(op->getResult(0)), UnpadHeadDim(result, v_head_dim));
         return true;
     }
 
@@ -1532,8 +1579,13 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = bc.getNumber("scale"))
             scale = static_cast<float>(*v);
 
-        auto result =
-            mlx::core::fast::scaled_dot_product_attention(*queries, *keys, *vals, scale, "causal");
+        int q_head_dim = queries->shape().back();
+        int v_head_dim = vals->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
+        auto result = mlx::core::fast::scaled_dot_product_attention(
+            PadHeadDim(*queries, padded), PadHeadDim(*keys, padded), PadHeadDim(*vals, padded),
+            scale, "causal");
+        result = UnpadHeadDim(result, v_head_dim);
         values.emplace(ToKey(op->getResult(0)), std::move(result));
         return true;
     }
@@ -2238,9 +2290,12 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
     // Handle mps.sdpa_bwd — backward for SDPA via mlx::core::vjp.
     // Inputs: q, k, v, mask, grad_out; backend_config: {"scale": <float>}
     // Outputs: dq, dk, dv
+    // A fourth result additionally returns the cotangent of the mask, which an additive bias
+    // needs: in triangle attention the bias is a projection of the pair representation, so
+    // without it the gradient w.r.t. the model input is wrong rather than merely absent.
     if (callTargetName == "mps.sdpa_bwd") {
-        if (op->getNumOperands() != 5 || op->getNumResults() != 3) {
-            MPS_LOG_ERROR("mps.sdpa_bwd: expected 5 inputs and 3 outputs\n");
+        if (op->getNumOperands() != 5 || (op->getNumResults() != 3 && op->getNumResults() != 4)) {
+            MPS_LOG_ERROR("mps.sdpa_bwd: expected 5 inputs and 3 or 4 outputs\n");
             return false;
         }
         auto* q = RequireValue(values, op->getOperand(0), "mps.sdpa_bwd");
@@ -2260,15 +2315,41 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = bc.getNumber("scale"))
             scale = static_cast<float>(*v);
 
-        auto additive_mask = MaskToAdditive(*mask, q->dtype());
-        auto vjp_fn = [scale, &additive_mask](const std::vector<mlx::core::array>& primals) {
+        bool wantMaskGrad = op->getNumResults() == 4;
+        if (wantMaskGrad && mask->dtype() == mlx::core::bool_) {
+            MPS_LOG_ERROR("mps.sdpa_bwd: a mask cotangent requires a floating (additive) mask; a "
+                          "boolean gating mask is not differentiable\n");
+            return false;
+        }
+
+        int q_head_dim = q->shape().back();
+        int v_head_dim = v->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
+        auto qp = PadHeadDim(*q, padded);
+        auto kp = PadHeadDim(*k, padded);
+        auto vp = PadHeadDim(*v, padded);
+        // The cotangent matches the forward output, so it is padded alongside the values.
+        auto gp = PadHeadDim(*g, padded);
+        auto dtype = q->dtype();
+
+        std::vector<mlx::core::array> primals{qp, kp, vp};
+        // The mask becomes a primal only when its cotangent is wanted; otherwise it stays
+        // captured, keeping the differentiated graph exactly as small as it was before.
+        if (wantMaskGrad)
+            primals.push_back(*mask);
+        auto additive_mask = MaskToAdditive(*mask, dtype);
+        auto vjp_fn = [scale, dtype, wantMaskGrad,
+                       &additive_mask](const std::vector<mlx::core::array>& p) {
+            auto m = wantMaskGrad ? mlx::core::astype(p[3], dtype) : additive_mask;
             return std::vector<mlx::core::array>{mlx::core::fast::scaled_dot_product_attention(
-                primals[0], primals[1], primals[2], scale, "", additive_mask)};
+                p[0], p[1], p[2], scale, "", m)};
         };
-        auto [fwd_out, grads] = mlx::core::vjp(vjp_fn, {*q, *k, *v}, {*g});
-        values.emplace(ToKey(op->getResult(0)), std::move(grads[0]));
-        values.emplace(ToKey(op->getResult(1)), std::move(grads[1]));
-        values.emplace(ToKey(op->getResult(2)), std::move(grads[2]));
+        auto [fwd_out, grads] = mlx::core::vjp(vjp_fn, primals, {gp});
+        values.emplace(ToKey(op->getResult(0)), UnpadHeadDim(grads[0], q_head_dim));
+        values.emplace(ToKey(op->getResult(1)), UnpadHeadDim(grads[1], q_head_dim));
+        values.emplace(ToKey(op->getResult(2)), UnpadHeadDim(grads[2], v_head_dim));
+        if (wantMaskGrad)
+            values.emplace(ToKey(op->getResult(3)), std::move(grads[3]));
         return true;
     }
 
@@ -2290,14 +2371,19 @@ bool HandleCustomCall(mlir::Operation* op, ValueMap& values, std::vector<mlx::co
         if (auto v = bc.getNumber("scale"))
             scale = static_cast<float>(*v);
 
+        int q_head_dim = q->shape().back();
+        int v_head_dim = v->shape().back();
+        int padded = SdpaPaddedHeadDim(std::max(q_head_dim, v_head_dim));
         auto vjp_fn = [scale](const std::vector<mlx::core::array>& primals) {
             return std::vector<mlx::core::array>{mlx::core::fast::scaled_dot_product_attention(
                 primals[0], primals[1], primals[2], scale, "causal")};
         };
-        auto [fwd_out, grads] = mlx::core::vjp(vjp_fn, {*q, *k, *v}, {*g});
-        values.emplace(ToKey(op->getResult(0)), std::move(grads[0]));
-        values.emplace(ToKey(op->getResult(1)), std::move(grads[1]));
-        values.emplace(ToKey(op->getResult(2)), std::move(grads[2]));
+        auto [fwd_out, grads] = mlx::core::vjp(
+            vjp_fn, {PadHeadDim(*q, padded), PadHeadDim(*k, padded), PadHeadDim(*v, padded)},
+            {PadHeadDim(*g, padded)});
+        values.emplace(ToKey(op->getResult(0)), UnpadHeadDim(grads[0], q_head_dim));
+        values.emplace(ToKey(op->getResult(1)), UnpadHeadDim(grads[1], q_head_dim));
+        values.emplace(ToKey(op->getResult(2)), UnpadHeadDim(grads[2], v_head_dim));
         return true;
     }
 

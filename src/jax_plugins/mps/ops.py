@@ -159,18 +159,42 @@ def sdpa(q, k, v, *, scale=None, is_causal=False, mask=None):
 
 _sdpa_bwd_p = Primitive("mps.sdpa_bwd")
 _sdpa_bwd_p.multiple_results = True
-_sdpa_bwd_p.def_abstract_eval(
-    lambda q, k, v, mask, g, *, scale: (
+
+
+# A float mask is an additive bias and therefore differentiable, so its cotangent is returned as a
+# fourth output. That matters for attention whose bias is itself computed from the model input --
+# triangle attention projects it from the pair representation -- where dropping it makes the
+# gradient wrong rather than merely incomplete. A boolean gating mask is not differentiable, so
+# only three outputs are produced for it.
+def _sdpa_mask_is_differentiable(mask):
+    return jnp.issubdtype(mask.dtype, jnp.floating)
+
+
+# `mask_grad` is a PARAMETER rather than something inferred from the mask's dtype inside the rules.
+# The number of results must be part of the primitive's cache key: JAX caches lowerings per
+# primitive+params, so inferring it from an operand dtype lets a three-output lowering be reused
+# for a four-output call and the lowering fails with a bare `StopIteration`.
+def _sdpa_bwd_abstract(q, k, v, mask, g, *, scale, mask_grad):
+    outs = [
         ShapedArray(q.shape, q.dtype),
         ShapedArray(k.shape, k.dtype),
         ShapedArray(v.shape, v.dtype),
-    )
-)
-_sdpa_bwd_p.def_impl(
-    lambda q, k, v, mask, g, *, scale: jax.vjp(
-        lambda q, k, v: _sdpa_impl(q, k, v, mask, scale=scale), q, k, v
-    )[1](g)
-)
+    ]
+    if mask_grad:
+        outs.append(ShapedArray(mask.shape, mask.dtype))
+    return tuple(outs)
+
+
+def _sdpa_bwd_impl(q, k, v, mask, g, *, scale, mask_grad):
+    if mask_grad:
+        return jax.vjp(
+            lambda q, k, v, mask: _sdpa_impl(q, k, v, mask, scale=scale), q, k, v, mask
+        )[1](g)
+    return jax.vjp(lambda q, k, v: _sdpa_impl(q, k, v, mask, scale=scale), q, k, v)[1](g)
+
+
+_sdpa_bwd_p.def_abstract_eval(_sdpa_bwd_abstract)
+_sdpa_bwd_p.def_impl(_sdpa_bwd_impl)
 
 _sdpa_causal_bwd_p = Primitive("mps.sdpa_causal_bwd")
 _sdpa_causal_bwd_p.multiple_results = True
@@ -188,7 +212,7 @@ _sdpa_causal_bwd_p.def_impl(
 )
 
 
-def _sdpa_bwd_lowering(ctx, q, k, v, mask, g, *, scale):
+def _sdpa_bwd_lowering(ctx, q, k, v, mask, g, *, scale, mask_grad):
     avals = ctx.avals_out
     return mlir.custom_call(
         call_target_name="mps.sdpa_bwd",
@@ -218,7 +242,12 @@ def _sdpa_with_grad(q, k, v, mask, scale):
 
     def bwd_rule(res, g):
         q, k, v, mask = res
-        dq, dk, dv = _sdpa_bwd_p.bind(q, k, v, mask, g, scale=scale)
+        # `custom_vjp` wants one cotangent per primal, as a TUPLE (`bind` hands back a list).
+        mask_grad = _sdpa_mask_is_differentiable(mask)
+        grads = _sdpa_bwd_p.bind(q, k, v, mask, g, scale=scale, mask_grad=mask_grad)
+        if mask_grad:
+            return tuple(grads)
+        dq, dk, dv = grads
         return dq, dk, dv, None
 
     fwd.defvjp(fwd_rule, bwd_rule)
@@ -1674,14 +1703,10 @@ def register_fused_ops():
     )
 
     # Backward fallback lowerings for non-MPS platforms.
+    # Reuses `_sdpa_bwd_impl` rather than repeating it, so the fallback cannot drift from the
+    # primitive's own semantics — in particular the `mask_grad` result count.
     mlir.register_lowering(
-        _sdpa_bwd_p,
-        mlir.lower_fun(
-            lambda q, k, v, mask, g, scale=1.0: jax.vjp(
-                lambda q, k, v: _sdpa_impl(q, k, v, mask, scale=scale), q, k, v
-            )[1](g),
-            multiple_results=True,
-        ),
+        _sdpa_bwd_p, mlir.lower_fun(_sdpa_bwd_impl, multiple_results=True)
     )
     mlir.register_lowering(
         _sdpa_causal_bwd_p,
