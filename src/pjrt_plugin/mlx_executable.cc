@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -158,6 +159,53 @@ std::optional<mlx::core::array> MaybeBitcastNonFiniteFloat(const void* data,
     return std::nullopt;
 }
 
+// jax-mps#231: MLX has no float64, so MlirTypeToMlxDtype narrows f64 -> float32
+// (and complex<f64> -> complex64). That changes only the dtype *tag*: the
+// attribute payload is still 8-byte doubles, and the readers below reinterpret
+// the raw bytes through a `const float*` / `const complex64_t*`. Narrow by value
+// here so they don't decode garbage (#231: pi came back as 3.37e12, because its
+// low four bytes read as a float are 3370280550400.0). Returns nullopt when the
+// element type needs no narrowing, so callers use the raw bytes unchanged.
+struct NarrowResult {
+    std::optional<std::vector<char>> data;  // narrowed bytes, if narrowing applied
+    bool malformed = false;                 // payload too short for its element width
+};
+
+NarrowResult NarrowF64Data(mlir::Type elemType, const void* data, size_t dataSize,
+                           size_t numElements) {
+    size_t doublesPerElement = 0;
+    if (elemType.isF64()) {
+        doublesPerElement = 1;
+    } else if (auto complexType = mlir::dyn_cast<mlir::ComplexType>(elemType);
+               complexType && complexType.getElementType().isF64()) {
+        doublesPerElement = 2;
+    } else {
+        return NarrowResult{std::nullopt, false};
+    }
+
+    const size_t numDoubles = numElements * doublesPerElement;
+    if (dataSize < numDoubles * sizeof(double)) {
+        // Cannot fall through to the size check below: `expectedSize` there is
+        // computed from the *narrowed* dtype (4 bytes for f64, 8 for
+        // complex<f64>), so a truncated payload would pass it and be
+        // reinterpreted as a plausible value. Report it here instead.
+        MPS_LOG_ERROR("Constant f64 data size mismatch: got %zu bytes, expected %zu\n", dataSize,
+                      numDoubles * sizeof(double));
+        return NarrowResult{std::nullopt, true};
+    }
+
+    // memcpy both ways: DenseElementsAttr::getRawData() is byte-oriented and not
+    // guaranteed to be element-aligned.
+    std::vector<char> narrowed(numDoubles * sizeof(float));
+    for (size_t i = 0; i < numDoubles; ++i) {
+        double value;
+        std::memcpy(&value, static_cast<const char*>(data) + i * sizeof(double), sizeof(double));
+        const float narrowedValue = static_cast<float>(value);
+        std::memcpy(narrowed.data() + i * sizeof(float), &narrowedValue, sizeof(float));
+    }
+    return NarrowResult{std::move(narrowed), false};
+}
+
 std::optional<mlx::core::array> CreateArrayFromDenseAttr(mlir::DenseElementsAttr attr) {
     auto tensorType = mlir::dyn_cast<mlir::RankedTensorType>(attr.getType());
     if (!tensorType) {
@@ -170,12 +218,31 @@ std::optional<mlx::core::array> CreateArrayFromDenseAttr(mlir::DenseElementsAttr
     auto mlxDtype = MlirTypeToMlxDtype(elemType);
     auto rawData = attr.getRawData();
 
+    size_t numElements = 1;
+    for (int dim : shape) {
+        numElements *= dim;
+    }
+
+    // jax-mps#231: f64/complex<f64> payloads must be narrowed by value before
+    // any of the typed reads below. `narrowed` owns the converted bytes for the
+    // rest of this function.
+    const void* dataPtr = rawData.data();
+    size_t dataSize = rawData.size();
+    auto narrowed = NarrowF64Data(elemType, dataPtr, dataSize, attr.isSplat() ? 1 : numElements);
+    if (narrowed.malformed) {
+        return std::nullopt;
+    }
+    if (narrowed.data) {
+        dataPtr = narrowed.data->data();
+        dataSize = narrowed.data->size();
+    }
+
     // Handle splat constants (single value broadcast to shape)
     if (attr.isSplat()) {
         // jax-mps#170: route non-finite floats through a bitcast (computed value).
-        auto scalar_opt = MaybeBitcastNonFiniteFloat(rawData.data(), {}, mlxDtype, 1);
+        auto scalar_opt = MaybeBitcastNonFiniteFloat(dataPtr, {}, mlxDtype, 1);
         if (!scalar_opt)
-            scalar_opt = CreateArrayWithTypedPtr(rawData.data(), {}, mlxDtype);
+            scalar_opt = CreateArrayWithTypedPtr(dataPtr, {}, mlxDtype);
         if (!scalar_opt) {
             MPS_LOG_ERROR("Unsupported dtype %d for splat constant\n",
                           static_cast<int>(static_cast<mlx::core::Dtype::Val>(mlxDtype)));
@@ -189,10 +256,6 @@ std::optional<mlx::core::array> CreateArrayFromDenseAttr(mlir::DenseElementsAttr
 
     // Validate data size matches expected size
     size_t elemSize = GetDtypeSize(mlxDtype);
-    size_t numElements = 1;
-    for (int dim : shape) {
-        numElements *= dim;
-    }
     size_t expectedSize = numElements * elemSize;
 
     // MLIR's DenseElementsAttr stores i1 either bit-packed (1 bit per element,
@@ -201,14 +264,14 @@ std::optional<mlx::core::array> CreateArrayFromDenseAttr(mlir::DenseElementsAttr
     // Disambiguate by comparing the raw data size against both encodings.
     if (mlxDtype == mlx::core::bool_) {
         const size_t bitPackedSize = (numElements + 7) / 8;
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(rawData.data());
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(dataPtr);
         std::vector<uint8_t> unpacked(numElements);
-        if (rawData.size() >= numElements) {
+        if (dataSize >= numElements) {
             // One byte per element — value is a non-zero byte for true.
             for (size_t i = 0; i < numElements; ++i) {
                 unpacked[i] = bytes[i] != 0 ? 1 : 0;
             }
-        } else if (rawData.size() >= bitPackedSize) {
+        } else if (dataSize >= bitPackedSize) {
             for (size_t i = 0; i < numElements; ++i) {
                 unpacked[i] = (bytes[i / 8] >> (i % 8)) & 1;
             }
@@ -216,23 +279,23 @@ std::optional<mlx::core::array> CreateArrayFromDenseAttr(mlir::DenseElementsAttr
             MPS_LOG_ERROR(
                 "Boolean constant data size mismatch: got %zu bytes, expected %zu (bit-packed) or "
                 "%zu (byte-per-element) for %zu elements\n",
-                rawData.size(), bitPackedSize, numElements, numElements);
+                dataSize, bitPackedSize, numElements, numElements);
             return std::nullopt;
         }
         auto arr = mlx::core::array(unpacked.data(), shape, mlx::core::uint8);
         return mlx::core::astype(arr, mlx::core::bool_);
     }
 
-    if (rawData.size() < expectedSize) {
-        MPS_LOG_ERROR("Constant data size mismatch: got %zu bytes, expected %zu\n", rawData.size(),
+    if (dataSize < expectedSize) {
+        MPS_LOG_ERROR("Constant data size mismatch: got %zu bytes, expected %zu\n", dataSize,
                       expectedSize);
         return std::nullopt;
     }
 
     // jax-mps#170: route non-finite floats through a bitcast (computed value).
-    auto result = MaybeBitcastNonFiniteFloat(rawData.data(), shape, mlxDtype, numElements);
+    auto result = MaybeBitcastNonFiniteFloat(dataPtr, shape, mlxDtype, numElements);
     if (!result)
-        result = CreateArrayWithTypedPtr(rawData.data(), shape, mlxDtype);
+        result = CreateArrayWithTypedPtr(dataPtr, shape, mlxDtype);
     if (!result) {
         MPS_LOG_ERROR("Unsupported dtype %d for constant\n",
                       static_cast<int>(static_cast<mlx::core::Dtype::Val>(mlxDtype)));
@@ -776,10 +839,62 @@ std::unique_ptr<MlxExecutable> MlxExecutable::Create(mps::ParsedModule parsed_mo
         }
     }
 
+    executable->ParseDonationAttributes();
+
     executable->valid_ = true;
     MPS_LOG_DEBUG("Created MlxExecutable with %zu outputs\n", executable->num_outputs_);
 
     return executable;
+}
+
+void MlxExecutable::ParseDonationAttributes() {
+    auto entry = parsed_module_.entry_func;
+    const unsigned num_args = entry.getNumArguments();
+
+    donated_inputs_.assign(num_args, false);
+    input_output_aliases_.assign(num_args, -1);
+    has_donations_ = false;
+
+    for (unsigned i = 0; i < num_args; ++i) {
+        bool donated = false;
+
+        if (auto alias = entry.getArgAttrOfType<mlir::IntegerAttr>(i, "tf.aliasing_output")) {
+            int64_t out_index = alias.getInt();
+            if (out_index < 0 || out_index >= num_outputs_) {
+                // invalid donation
+                MPS_LOG_WARN("Ignoring tf.aliasing_output=%lld on argument %u: only %zu outputs\n",
+                             static_cast<long long>(out_index), i, num_outputs_);
+            } else {
+                input_output_aliases_[i] = static_cast<int>(out_index);
+                donated = true;
+            }
+        }
+
+        if (auto donor = entry.getArgAttrOfType<mlir::BoolAttr>(i, "jax.buffer_donor")) {
+            donated = donated || donor.getValue();
+        }
+
+        donated_inputs_[i] = donated;
+        has_donations_ = has_donations_ || donated;
+    }
+
+    if (has_donations_) {
+        std::string summary;
+        llvm::raw_string_ostream os(summary);
+        for (unsigned i = 0; i < num_args; ++i) {
+            if (!donated_inputs_[i]) {
+                continue;
+            }
+            if (!summary.empty()) {
+                os << ", ";
+            }
+            os << i;
+            if (input_output_aliases_[i] != -1) {
+                os << "->out" << input_output_aliases_[i];
+            }
+        }
+        MPS_LOG_DEBUG("Donated arguments: %s\n", summary.c_str());
+    }
 }
 
 MlxExecutable::~MlxExecutable() = default;
@@ -809,7 +924,47 @@ std::string MlxExecutable::OptimizedModuleText() const {
     return text;
 }
 
-MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs) {
+bool MlxExecutable::ResolveDonations(const std::vector<MlxBuffer*>& inputs,
+                                     const std::vector<int64_t>& non_donatable,
+                                     std::vector<bool>& donate, std::string& error) const {
+    donate.clear();
+    if (!has_donations_ || inputs.size() != donated_inputs_.size()) {
+        return true;
+    }
+
+    donate = donated_inputs_;
+
+    for (int64_t index : non_donatable) {
+        if (index >= 0 && static_cast<size_t>(index) < donate.size()) {
+            donate[index] = false;
+        }
+    }
+
+    // A donated buffer must not appear at any other argument position: its
+    // storage would be reclaimed while still in use. Reject this like XLA's
+    // PJRT clients do, before anything has been invalidated.
+    std::unordered_map<const MlxBuffer*, size_t> first_use;
+    first_use.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto [it, inserted] = first_use.emplace(inputs[i], i);
+        if (inserted) {
+            continue;
+        }
+        size_t first = it->second;
+        if (donate[first] || donate[i]) {
+            error =
+                "Attempt to use a buffer that was previously donated in the same call to "
+                "Execute() (flattened argument " +
+                std::to_string(i) + ", first use: " + std::to_string(first) + ")";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs,
+                                        const std::vector<int64_t>& non_donatable) {
     MlxExecuteResult result;
     const bool profiling = IsProfilingEnabled();
     Clock::time_point exec_start;
@@ -853,6 +1008,14 @@ MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs) {
         inputArrays.push_back(inputs[i]->array());
     }
 
+    std::vector<bool> donations;
+    if (!ResolveDonations(inputs, non_donatable, donations, result.error_message)) {
+        MPS_LOG_ERROR("%s\n", result.error_message.c_str());
+        return result;
+    }
+    const bool anyDonations =
+        std::any_of(donations.cbegin(), donations.cend(), [](bool d) { return d; });
+
     ExecContext ctx;
     ctx.module = *parsed_module_.module;
 
@@ -860,6 +1023,9 @@ MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs) {
         dispatch_start = Clock::now();
     }
     std::vector<mlx::core::array> outputs;
+    // Set when the compiled path was adopted without the trace-run probe below;
+    // a failure in the final eval then reverts to the eager path for later calls.
+    bool compile_unverified = false;
 
     static bool disable_compile = std::getenv("MPS_NO_COMPILE") != nullptr;
     {
@@ -896,17 +1062,26 @@ MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs) {
 
                 auto test_outputs = compiled_fn_(inputArrays);
                 if (!test_outputs.empty()) {
-                    mlx::core::eval(test_outputs);
-                    // An exception thrown by a primitive's eval on a stream
-                    // worker thread is caught there (MLX patch 10) and parked;
-                    // eval() above can complete without traversing an
-                    // array::wait() that would rethrow it. Probe explicitly so
-                    // a failed trace run triggers the catch below (falling back
-                    // to the eager path) instead of returning outputs whose
-                    // producing task died — i.e. never-written buffers. Also
-                    // consumes the parked exception so it cannot poison the
-                    // eager fallback run.
-                    mlx::core::scheduler::rethrow_pending_exception();
+                    // With donations, skip the probe: evaluating here while
+                    // inputArrays still holds the donated inputs would keep
+                    // them alive and forfeit the memory reuse on this call.
+                    // The final eval below still surfaces any failure, and
+                    // compile_unverified reverts to the eager path if it does.
+                    if (anyDonations) {
+                        compile_unverified = true;
+                    } else {
+                        mlx::core::eval(test_outputs);
+                        // An exception thrown by a primitive's eval on a stream
+                        // worker thread is caught there (MLX patch 10) and parked;
+                        // eval() above can complete without traversing an
+                        // array::wait() that would rethrow it. Probe explicitly so
+                        // a failed trace run triggers the catch below (falling back
+                        // to the eager path) instead of returning outputs whose
+                        // producing task died — i.e. never-written buffers. Also
+                        // consumes the parked exception so it cannot poison the
+                        // eager fallback run.
+                        mlx::core::scheduler::rethrow_pending_exception();
+                    }
                     compile_succeeded_ = true;
                     outputs = std::move(test_outputs);
                     MPS_LOG_INFO("MLX compile() succeeded - using compiled execution path\n");
@@ -940,6 +1115,20 @@ MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs) {
         }
         return result;
     }
+
+    // invalidate donated inputs
+    if (anyDonations) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (donations[i]) {
+                // replace underlying array, dropping the previous reference
+                mlx::core::array& array = inputs[i]->array();
+                array = mlx::core::array({}, array.dtype());
+                // and mark as deleted
+                inputs[i]->Delete();
+            }
+        }
+    }
+    inputArrays.clear();
 
     if (profiling) {
         eval_start = Clock::now();
@@ -980,6 +1169,10 @@ MlxExecuteResult MlxExecutable::Execute(const std::vector<MlxBuffer*>& inputs) {
             mlx::core::scheduler::rethrow_pending_exception();
         } catch (const std::exception& e) {
             MPS_LOG_ERROR("MLX evaluation failed: %s\n", e.what());
+            if (compile_unverified) {
+                MPS_LOG_INFO("Unverified compiled path failed, using direct path\n");
+                compile_succeeded_ = false;
+            }
             result.error_message = std::string("eval: ") + e.what();
             capture.AbortCapture();
             return result;
