@@ -44,12 +44,15 @@ struct MklConstant {
 };
 
 // Run kernel `kname` from the metallib at `libpath`, producing outputs of the
-// given shapes/dtypes. `hash_name` is the pipeline cache key (defaults to
-// `kname` when empty). `threadgroup` is threads per group. When
+// given shapes/dtypes. `hash_name` is appended to the pipeline cache key, which
+// always includes `kname` and the function-constant values.
+// `threadgroup` is threads per group. When
 // `by_threadgroups` is false, `grid` is the total thread count per dim (MLX
 // dispatch_threads); when true, `grid` is the number of threadgroups per dim
 // (dispatch_threadgroups, for kernels that index by threadgroup_position_in_grid).
-// `buffers` empty => positional binding.
+// `buffers` empty => positional binding. Throws std::invalid_argument if the
+// positional layout needs more than 31 slots, a buffer slot is outside 0..30 or
+// bound twice, or a function-constant index is negative or set twice.
 std::vector<array> metal_kernel_lib(const std::vector<array>& inputs,
                                     const std::vector<Shape>& out_shapes,
                                     const std::vector<Dtype>& out_dtypes,

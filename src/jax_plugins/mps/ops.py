@@ -656,10 +656,11 @@ _metal_kernel_jit_p.def_abstract_eval(_metal_kernel_jit_abstract)
 
 
 def _metal_kernel_jit_impl(*inputs, **params):
-    raise NotImplementedError(
-        "mps.metal_kernel_jit is only lowered on the MPS backend (no host/CPU "
-        "equivalent for arbitrary Metal source)."
-    )
+    # Eager calls compile the single primitive, like JAX's own primitives.
+    # Only the MPS lowering exists (arbitrary Metal source has no CPU
+    # equivalent), so on other backends lowering fails with JAX's usual
+    # "no lowering for platform" error.
+    return jax.jit(lambda *xs: _metal_kernel_jit_p.bind(*xs, **params))(*inputs)
 
 
 _metal_kernel_jit_p.def_impl(_metal_kernel_jit_impl)
@@ -743,10 +744,18 @@ def metal_kernel_jit(
     if len(output_names) != len(output_shapes):
         raise ValueError("output_names must match the number of outputs")
 
-    if len(inputs) + len(output_shapes) > _MAX_METAL_BUFFERS:
+    # MLX also binds one buffer per <input>_shape / _strides / _ndim the source
+    # references, so those count toward the slot limit too.
+    n_metadata = sum(
+        f"{n}{suffix}" in source
+        for n in input_names
+        for suffix in ("_shape", "_strides", "_ndim")
+    )
+    if len(inputs) + len(output_shapes) + n_metadata > _MAX_METAL_BUFFERS:
         raise ValueError(
             f"metal_kernel_jit: {len(inputs)} inputs + {len(output_shapes)} outputs "
-            f"needs more than the {_MAX_METAL_BUFFERS} buffer slots Metal provides"
+            f"+ {n_metadata} shape/stride/ndim buffers needs more than the "
+            f"{_MAX_METAL_BUFFERS} buffer slots Metal provides"
         )
 
     out_shapes = tuple(tuple(int(d) for d in s) for s in output_shapes)
@@ -792,9 +801,8 @@ _metal_kernel_lib_p.def_abstract_eval(_metal_kernel_lib_abstract)
 
 
 def _metal_kernel_lib_impl(*inputs, **params):
-    raise NotImplementedError(
-        "mps.metal_kernel_lib is only lowered on the MPS backend."
-    )
+    # See _metal_kernel_jit_impl.
+    return jax.jit(lambda *xs: _metal_kernel_lib_p.bind(*xs, **params))(*inputs)
 
 
 _metal_kernel_lib_p.def_impl(_metal_kernel_lib_impl)
@@ -880,6 +888,11 @@ def _canon_buffers(buffers, n_inputs, n_outputs):
             out.append((slot, "output", arg, None))
         else:  # bytes
             out.append((slot, "bytes", None, bytes(b["bytes"])))
+    # Outputs are allocated uninitialized, so every result needs a slot.
+    bound_outputs = {arg for (_, kind, arg, _) in out if kind == "output"}
+    for i in range(n_outputs):
+        if i not in bound_outputs:
+            raise ValueError(f"output {i} is not bound to a buffer slot")
     return tuple(out)
 
 
@@ -946,8 +959,9 @@ def metal_kernel_lib(
       ``"input": operand_idx``, ``"output": result_idx``, or ``"bytes": bytes``.
     - `function_constants`: list of dicts ``{"index", "type", "value"}`` where
       type is one of ``"bool" | "int" | "uint" | "float"``.
-    - `hash_name`: pipeline cache key (defaults to `name`); give distinct keys to
-      distinct function-constant specializations of the same kernel.
+    - `hash_name`: extra pipeline cache key. The kernel name and function-constant
+      values are always part of the key, so distinct kernels and distinct
+      specializations never share a cached pipeline.
     - `dispatch`: ``"threads"`` (default; `grid` is the total thread count per
       dim) or ``"threadgroups"`` (`grid` is the threadgroup count per dim, for
       kernels that index by threadgroup_position_in_grid).
@@ -959,7 +973,7 @@ def metal_kernel_lib(
     inputs = [jnp.asarray(x) for x in inputs]
     out_shapes = tuple(tuple(int(d) for d in s) for s in output_shapes)
     out_dtypes = tuple(jnp.dtype(d) for d in output_dtypes)
-    if buffers is None and len(inputs) + len(out_shapes) > _MAX_METAL_BUFFERS:
+    if not buffers and len(inputs) + len(out_shapes) > _MAX_METAL_BUFFERS:
         raise ValueError(
             f"metal_kernel_lib: {len(inputs)} inputs + {len(out_shapes)} outputs "
             f"needs more than the {_MAX_METAL_BUFFERS} buffer slots Metal provides"
