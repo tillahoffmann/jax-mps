@@ -25,9 +25,15 @@ struct MklBuffer {
     Kind kind = kInput;
     int arg = 0;                 // operand index (kInput) / result index (kOutput)
     std::vector<uint8_t> bytes;  // payload for kBytes (e.g. a packed params struct)
+    // kOutput only: zero the result's first `bytes_to_zero` bytes before the
+    // dispatch (0: leave it uninitialized), for kernels that accumulate into
+    // their output, e.g. with atomics. As jaxlib's triton_kernel_call
+    // (TritonKernelCall.Parameter.Array.bytes_to_zero).
+    uint64_t bytes_to_zero = 0;
 
     bool operator==(const MklBuffer& o) const {
-        return slot == o.slot && kind == o.kind && arg == o.arg && bytes == o.bytes;
+        return slot == o.slot && kind == o.kind && arg == o.arg && bytes == o.bytes &&
+               bytes_to_zero == o.bytes_to_zero;
     }
 };
 
@@ -52,7 +58,8 @@ struct MklConstant {
 // (dispatch_threadgroups, for kernels that index by threadgroup_position_in_grid).
 // `buffers` empty => positional binding. Throws std::invalid_argument if the
 // positional layout needs more than 31 slots, a buffer slot is outside 0..30 or
-// bound twice, or a function-constant index is negative or set twice.
+// bound twice, a bytes_to_zero is set on a non-output buffer or exceeds its
+// output's size, or a function-constant index is negative or set twice.
 std::vector<array> metal_kernel_lib(const std::vector<array>& inputs,
                                     const std::vector<Shape>& out_shapes,
                                     const std::vector<Dtype>& out_dtypes,

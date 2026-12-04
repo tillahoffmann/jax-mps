@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
@@ -59,6 +60,24 @@ MTL::DataType to_mtl_type(MklConstant::Type t) {
             return MTL::DataType::DataTypeFloat;
     }
     return MTL::DataType::DataTypeBool;
+}
+
+// Zero the first `nbytes` bytes of `out`'s (already allocated) buffer on stream
+// `s`: a scalar fill of a flat view of it, in 4-byte words when `nbytes` allows,
+// else in bytes. Pushes the view and the scalar onto `keep`, which must outlive
+// the command buffer.
+void ZeroLeadingBytes(const array& out, size_t nbytes, const Stream& s, std::vector<array>& keep) {
+    Dtype t = nbytes % 4 == 0 ? uint32 : uint8;
+    size_t n = nbytes / size_of(t);
+    if (n > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        throw std::runtime_error("metal_kernel_lib: bytes_to_zero too large");
+    array view(Shape{static_cast<int32_t>(n)}, t, nullptr, {});
+    array::Flags flags;
+    flags.contiguous = flags.row_contiguous = flags.col_contiguous = true;
+    view.copy_shared_buffer(out, Strides{1}, flags, n);
+    keep.emplace_back(0, t);
+    copy_gpu_inplace(keep.back(), view, CopyType::Scalar, s);
+    keep.push_back(std::move(view));
 }
 
 // Multi-output primitive that dispatches one kernel from a precompiled metallib.
@@ -119,9 +138,20 @@ void MetalKernelLibKernel::eval_gpu(const std::vector<array>& inputs, std::vecto
             in_ptrs.push_back(&copies.back());
         }
     }
-    // Outputs are constructed row-contiguous by make_arrays; just back them.
-    for (auto& out : outputs) {
+    // Outputs are constructed row-contiguous by make_arrays; back them
+    // (uninitialized), then zero the leading bytes_to_zero bytes of each output
+    // a buffer entry asks for, on this stream before the dispatch, as jaxlib's
+    // triton_kernel_call memsets them before its launch.
+    for (auto& out : outputs)
         out.set_data(allocator::malloc(out.nbytes()));
+    std::vector<array> zeroing;
+    for (const auto& b : buffers_) {
+        if (b.kind != MklBuffer::kOutput || b.bytes_to_zero == 0)
+            continue;
+        if (b.arg < 0 || static_cast<size_t>(b.arg) >= outputs.size() ||
+            b.bytes_to_zero > outputs[b.arg].nbytes())
+            throw std::runtime_error("metal_kernel_lib: bytes_to_zero out of range");
+        ZeroLeadingBytes(outputs[b.arg], b.bytes_to_zero, s, zeroing);
     }
 
     // Specialize the pipeline on the requested function constants. The value
@@ -139,6 +169,10 @@ void MetalKernelLibKernel::eval_gpu(const std::vector<array>& inputs, std::vecto
     auto* lib = d.get_library(libpath_, libpath_);
     auto* kernel = d.get_kernel(kname_, lib, PipelineKey(kname_, hash_name_, constants_), fclist);
     auto& enc = metal::get_command_encoder(s);
+    // The kernel must observe the zeroing. MLX would barrier on the output
+    // rebind anyway (set_output_array checks prior outputs); be explicit.
+    if (!zeroing.empty())
+        enc.barrier();
     enc.set_compute_pipeline_state(kernel);
 
     if (buffers_.empty()) {
@@ -179,6 +213,7 @@ void MetalKernelLibKernel::eval_gpu(const std::vector<array>& inputs, std::vecto
         enc.dispatch_threads(grid, tg);
     }
     enc.add_temporaries(std::move(copies));
+    enc.add_temporaries(std::move(zeroing));
 }
 
 }  // namespace
@@ -206,6 +241,19 @@ std::vector<array> metal_kernel_lib(const std::vector<array>& inputs,
         if (b.kind == MklBuffer::kOutput && b.arg >= 0 &&
             static_cast<size_t>(b.arg) < bound_outputs.size())
             bound_outputs[b.arg] = true;
+        if (b.bytes_to_zero > 0) {
+            if (b.kind != MklBuffer::kOutput || b.arg < 0 ||
+                static_cast<size_t>(b.arg) >= out_shapes.size())
+                throw std::invalid_argument(
+                    "metal_kernel_lib: bytes_to_zero set on a buffer that is not an output");
+            size_t nbytes = size_of(out_dtypes[b.arg]);
+            for (auto dim : out_shapes[b.arg])
+                nbytes *= static_cast<size_t>(dim);
+            if (b.bytes_to_zero > nbytes)
+                throw std::invalid_argument("metal_kernel_lib: bytes_to_zero of output " +
+                                            std::to_string(b.arg) + " exceeds its " +
+                                            std::to_string(nbytes) + " bytes");
+        }
     }
     // Outputs are allocated uninitialized, so an explicit layout that never
     // binds one would hand back garbage.

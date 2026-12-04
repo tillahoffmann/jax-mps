@@ -209,6 +209,18 @@ _LIB_SOURCE = textwrap.dedent(
                           uint g [[threadgroup_position_in_grid]]) {
         out[g] = a[g] * 2.0f;
     }
+    // Accumulate into the output: correct only if it starts at zero
+    // (bytes_to_zero), since MLX hands out recycled, uninitialized buffers.
+    kernel void accum(device const float* a   [[buffer(0)]],
+                      device float*       out [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+        out[i] = out[i] + a[i];
+    }
+    kernel void accum_u8(device const uchar* a   [[buffer(0)]],
+                         device uchar*       out [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+        out[i] = out[i] + a[i];
+    }
     """
 ).strip()
 
@@ -632,3 +644,121 @@ def test_metal_kernel_lib_name_and_hash_name_boundary(vadd_metallib):
     np.testing.assert_allclose(
         np.asarray(shifted), expected + 100, rtol=1e-6, atol=1e-5
     )
+
+
+def _accum(a, metallib_path, *, kernel="accum", threads=None, bytes_to_zero):
+    n = a.shape[0]
+    (out,) = metal_kernel_lib(
+        kernel,
+        [a],
+        metallib_path=metallib_path,
+        output_shapes=[(n,)],
+        output_dtypes=[a.dtype],
+        grid=(threads or n, 1, 1),
+        threadgroup=(1, 1, 1),
+        buffers=[
+            {"slot": 0, "input": 0},
+            {"slot": 1, "output": 0, "bytes_to_zero": bytes_to_zero},
+        ],
+    )
+    return out
+
+
+def _dirty_pool(n, dtype):
+    """Leave freed, non-zero buffers of n elements in MLX's buffer cache, so a
+    later output of that size is likely recycled rather than fresh (fresh
+    buffers come zeroed from the OS and would hide a missing zero fill)."""
+    x = jax.device_put(jnp.zeros((n,), dtype), jax.devices("mps")[0])
+    for _ in range(4):
+        y = _fill7(x)
+        y.block_until_ready()
+        del y
+
+
+# Computed on the device (a constant would be folded and never freed).
+_fill7 = jax.jit(lambda x: x * 0 + 7)
+
+
+def test_metal_kernel_lib_bytes_to_zero_whole_output(vadd_metallib):
+    """An accumulating kernel sees a zeroed output on every run, recycled
+    buffers included."""
+    n = 1024
+    a = jax.random.normal(jax.random.PRNGKey(11), (n,))
+    fn = jax.jit(lambda a: _accum(a, vadd_metallib, bytes_to_zero=4 * n))
+    for _ in range(5):
+        _dirty_pool(n, jnp.float32)
+        out = np.asarray(fn(jax.device_put(a, jax.devices("mps")[0])))
+        np.testing.assert_array_equal(out, np.asarray(a))
+
+
+def test_metal_kernel_lib_bytes_to_zero_leading_bytes(vadd_metallib):
+    """Only the first bytes_to_zero bytes are zeroed; here the kernel touches
+    only those."""
+    n = 1024
+    a = jax.random.normal(jax.random.PRNGKey(12), (n,))
+    fn = jax.jit(
+        lambda a: _accum(a, vadd_metallib, threads=n // 2, bytes_to_zero=4 * (n // 2))
+    )
+    _dirty_pool(n, jnp.float32)
+    out = np.asarray(fn(jax.device_put(a, jax.devices("mps")[0])))
+    np.testing.assert_array_equal(out[: n // 2], np.asarray(a)[: n // 2])
+
+
+def test_metal_kernel_lib_bytes_to_zero_not_whole_words(vadd_metallib):
+    """A byte count that is not a multiple of 4 is zeroed byte by byte."""
+    n = 7
+    a = jnp.arange(1, n + 1, dtype=jnp.uint8)
+    fn = jax.jit(
+        lambda a: _accum(a, vadd_metallib, kernel="accum_u8", bytes_to_zero=n)
+    )
+    for _ in range(3):
+        _dirty_pool(n, jnp.uint8)
+        out = np.asarray(fn(jax.device_put(a, jax.devices("mps")[0])))
+        np.testing.assert_array_equal(out, np.asarray(a))
+
+
+def test_metal_kernel_lib_bytes_to_zero_rejected(vadd_metallib):
+    """bytes_to_zero applies to outputs only, and at most their size."""
+    kw = dict(
+        metallib_path=vadd_metallib,
+        output_shapes=[(4,)],
+        output_dtypes=[jnp.float32],
+        grid=(4, 1, 1),
+        threadgroup=(4, 1, 1),
+    )
+    with pytest.raises(ValueError, match="output buffer only"):
+        metal_kernel_lib(
+            "accum",
+            [jnp.zeros(4)],
+            buffers=[
+                {"slot": 0, "input": 0, "bytes_to_zero": 16},
+                {"slot": 1, "output": 0},
+            ],
+            **kw,
+        )
+    with pytest.raises(ValueError, match="bytes_to_zero 17 out of range"):
+        metal_kernel_lib(
+            "accum",
+            [jnp.zeros(4)],
+            buffers=[
+                {"slot": 0, "input": 0},
+                {"slot": 1, "output": 0, "bytes_to_zero": 17},
+            ],
+            **kw,
+        )
+
+
+def test_metal_kernel_lib_backend_rejects_oversized_bytes_to_zero(vadd_metallib):
+    """The backend checks bytes_to_zero against the output's size even when the
+    Python canonicalizer is bypassed."""
+
+    def fn(a):
+        return _bind_metal_kernel_lib_unchecked(
+            a,
+            vadd_metallib,
+            buffers=((0, "input", 0, None), (5, "output", 0, 1000)),
+            function_constants=None,
+        )
+
+    with pytest.raises(RuntimeError, match="bytes_to_zero"):
+        np.asarray(_run_on_mps(fn, jnp.zeros((4,), jnp.float32)))

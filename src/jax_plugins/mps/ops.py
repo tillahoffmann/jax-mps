@@ -13,6 +13,8 @@ decompose to standard JAX ops.
 
 import importlib
 import json
+import math
+import operator
 import warnings
 
 import jax
@@ -836,6 +838,7 @@ def _metal_kernel_lib_lowering(
         cfg["buffers"] = [
             {"slot": slot, "kind": kind}
             | ({"bytes": list(payload)} if kind == "bytes" else {"arg": arg})
+            | ({"bytes_to_zero": payload} if kind == "output" and payload else {})
             for (slot, kind, arg, payload) in buffers
         ]
     if function_constants is not None:
@@ -851,13 +854,28 @@ def _metal_kernel_lib_lowering(
     ).results
 
 
-def _canon_buffers(buffers, n_inputs, n_outputs):
-    """Normalize buffer specs to a hashable tuple of (slot, kind, arg, bytes)."""
+# Every key a `buffers` entry of metal_kernel_lib may carry.
+_BUFFER_KEYS = ("slot", "input", "output", "bytes", "bytes_to_zero")
+
+
+def _canon_buffers(buffers, n_inputs, out_nbytes):
+    """Normalize buffer specs to a hashable tuple of (slot, kind, arg, payload):
+    payload is the bytes of a "bytes" entry, an output's bytes_to_zero (None for
+    none), and None for an input."""
     if not buffers:  # None or empty => default positional binding
         return None
+    n_outputs = len(out_nbytes)
     out = []
     seen_slots = set()
     for b in buffers:
+        # An ignored key is a silent wrong answer: a misspelt "bytes_to_zero"
+        # would leave the output uninitialized.
+        unknown = [k for k in b if k not in _BUFFER_KEYS]
+        if unknown:
+            raise ValueError(
+                f"unknown key(s) {unknown} in buffer spec; "
+                f"expected only {list(_BUFFER_KEYS)}"
+            )
         slot = int(b["slot"])
         if not 0 <= slot < _MAX_METAL_BUFFERS:
             raise ValueError(
@@ -872,6 +890,8 @@ def _canon_buffers(buffers, n_inputs, n_outputs):
                 "buffer spec needs exactly one of 'input'/'output'/'bytes'"
             )
         (kind,) = kinds
+        if kind != "output" and "bytes_to_zero" in b:
+            raise ValueError("bytes_to_zero applies to an output buffer only")
         if kind == "input":
             arg = int(b["input"])
             if not 0 <= arg < n_inputs:
@@ -885,7 +905,17 @@ def _canon_buffers(buffers, n_inputs, n_outputs):
                 raise ValueError(
                     f"buffer output index {arg} out of range (0..{n_outputs - 1})"
                 )
-            out.append((slot, "output", arg, None))
+            zero = b.get("bytes_to_zero", 0)
+            # A byte count, not a flag: True would zero one byte.
+            if isinstance(zero, bool) or not hasattr(zero, "__index__"):
+                raise ValueError(f"bytes_to_zero must be an integer, got {zero!r}")
+            zero = operator.index(zero)
+            if not 0 <= zero <= out_nbytes[arg]:
+                raise ValueError(
+                    f"bytes_to_zero {zero} out of range for output {arg} "
+                    f"(0..{out_nbytes[arg]} bytes)"
+                )
+            out.append((slot, "output", arg, zero or None))
         else:  # bytes
             out.append((slot, "bytes", None, bytes(b["bytes"])))
     # Outputs are allocated uninitialized, so every result needs a slot.
@@ -957,6 +987,11 @@ def metal_kernel_lib(
 
     - `buffers`: list of dicts, each with ``"slot"`` and exactly one of
       ``"input": operand_idx``, ``"output": result_idx``, or ``"bytes": bytes``.
+      An output entry may add ``"bytes_to_zero": n``: its first `n` bytes are
+      zeroed before the dispatch (the rest stays uninitialized), for a kernel
+      that accumulates into it, e.g. with atomics. As jaxlib's
+      triton_kernel_call; pass the output's full size to zero all of it.
+      Any other key is an error.
     - `function_constants`: list of dicts ``{"index", "type", "value"}`` where
       type is one of ``"bool" | "int" | "uint" | "float"``.
     - `hash_name`: extra pipeline cache key. The kernel name and function-constant
@@ -986,7 +1021,11 @@ def metal_kernel_lib(
         grid=_dim3(grid, "grid", 1),
         threadgroup=_dim3(threadgroup, "threadgroup", 1),
         dispatch=str(dispatch),
-        buffers=_canon_buffers(buffers, len(inputs), len(out_shapes)),
+        buffers=_canon_buffers(
+            buffers,
+            len(inputs),
+            [math.prod(s) * d.itemsize for s, d in zip(out_shapes, out_dtypes)],
+        ),
         function_constants=_canon_function_constants(function_constants),
         out_shapes=out_shapes,
         out_dtypes=out_dtypes,
