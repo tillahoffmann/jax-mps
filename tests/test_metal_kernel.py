@@ -4,9 +4,11 @@ Tests are MPS-only and check the output against a NumPy reference,
 since raw user kernels have no host/CPU equivalent.
 """
 
+import json
 import shutil
 import subprocess
 import textwrap
+import types
 
 import jax
 import jax.numpy as jnp
@@ -761,4 +763,73 @@ def test_metal_kernel_lib_backend_rejects_oversized_bytes_to_zero(vadd_metallib)
         )
 
     with pytest.raises(RuntimeError, match="bytes_to_zero"):
+        np.asarray(_run_on_mps(fn, jnp.zeros((4,), jnp.float32)))
+
+
+@pytest.mark.parametrize("key", ["zero_init", "bytes_to_zer"])
+def test_metal_kernel_lib_unknown_buffer_key_rejected(vadd_metallib, key):
+    """A key nobody reads must not pass silently: the output would not be zeroed."""
+    with pytest.raises(ValueError, match=f"unknown key.*{key}"):
+        metal_kernel_lib(
+            "accum",
+            [jnp.zeros(4)],
+            metallib_path=vadd_metallib,
+            output_shapes=[(4,)],
+            output_dtypes=[jnp.float32],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            buffers=[{"slot": 0, "input": 0}, {"slot": 1, "output": 0, key: 16}],
+        )
+
+
+@pytest.mark.parametrize("value", [True, False, np.True_, 16.0, "16", None])
+def test_metal_kernel_lib_bytes_to_zero_must_be_an_integer(vadd_metallib, value):
+    """True would zero one byte, and a float would be truncated."""
+    with pytest.raises(ValueError, match="bytes_to_zero must be an integer"):
+        metal_kernel_lib(
+            "accum",
+            [jnp.zeros(4)],
+            metallib_path=vadd_metallib,
+            output_shapes=[(4,)],
+            output_dtypes=[jnp.float32],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            buffers=[
+                {"slot": 0, "input": 0},
+                {"slot": 1, "output": 0, "bytes_to_zero": value},
+            ],
+        )
+
+
+def test_metal_kernel_lib_backend_rejects_unknown_buffer_key(
+    vadd_metallib, monkeypatch
+):
+    """A program emitted by something other than metal_kernel_lib (e.g. another
+    frontend) must fail in the backend too."""
+    from jax_plugins.mps import ops
+
+    def dumps(cfg):
+        cfg["buffers"][-1]["zero_init"] = True
+        return json.dumps(cfg)
+
+    monkeypatch.setattr(ops, "json", types.SimpleNamespace(dumps=dumps))
+
+    def fn(a):
+        # A complete, valid layout, so a backend that ignored the key would run
+        # the kernel and fail this test cleanly. The hash_name is used nowhere
+        # else, so no cached lowering can be reused.
+        (out,) = metal_kernel_lib(
+            "accum",
+            [a],
+            metallib_path=vadd_metallib,
+            output_shapes=[(4,)],
+            output_dtypes=[jnp.float32],
+            grid=(4, 1, 1),
+            threadgroup=(1, 1, 1),
+            hash_name="unknown_key_test",
+            buffers=[{"slot": 0, "input": 0}, {"slot": 1, "output": 0}],
+        )
+        return out
+
+    with pytest.raises(RuntimeError):
         np.asarray(_run_on_mps(fn, jnp.zeros((4,), jnp.float32)))
