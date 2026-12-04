@@ -1,3 +1,5 @@
+> This branch contains work from several different authors and releases a build containing a combination of changes. Please see [LOCAL_BUILD.md](LOCAL_BUILD.md) for a complete overview of changes and attribution.
+
 # jax-mps
 
 [![GitHub Action Badge](https://github.com/tillahoffmann/jax-mps/actions/workflows/build.yml/badge.svg)](https://github.com/tillahoffmann/jax-mps/actions/workflows/build.yml) [![PyPI](https://img.shields.io/pypi/v/jax-mps)](https://pypi.org/project/jax-mps/) ![JAX tests](https://img.shields.io/badge/JAX_tests-95.8%25_passing-yellow)[^1]
